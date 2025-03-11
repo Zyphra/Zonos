@@ -91,10 +91,13 @@ class TransformerBlock(nn.Module):
         self.mlp = FeedForward(config)
 
         self.num_heads_kv = config.attn_cfg["num_heads_kv"]
+        self.num_heads = config.attn_cfg["num_heads"]
+        self.use_gqa = config.attn_cfg["use_gqa"]
         self.head_dim = config.d_model // config.attn_cfg["num_heads"]
 
     def allocate_inference_cache(self, batch_size: int, max_seqlen: int, dtype: torch.dtype = torch.bfloat16):
-        return torch.empty(batch_size, max_seqlen, 2, self.num_heads_kv, self.head_dim, dtype=dtype), None
+        num_heads = self.num_heads_kv if self.use_gqa else self.num_heads
+        return torch.empty(batch_size, max_seqlen, 2, num_heads, self.head_dim, dtype=dtype), None
 
     def forward(self, x: torch.Tensor, inference_params: InferenceParams, freqs_cis: torch.Tensor) -> torch.Tensor:
         x = x + self.mixer(self.norm(x), inference_params, freqs_cis)
@@ -114,17 +117,74 @@ class Attention(nn.Module):
         self.in_proj = nn.Linear(config.d_model, total_head_dim, bias=False)
         self.out_proj = nn.Linear(self.num_heads * self.head_dim, config.d_model, bias=False)
 
-    def forward(self, x: torch.Tensor, inference_params: InferenceParams, freqs_cis: torch.Tensor) -> torch.Tensor:
-        batch_size, seqlen, _ = x.shape
+        self.use_gqa = config.attn_cfg["use_gqa"]
+        self.converted = False
+
+    def convert_gqa_weights_to_mha(self):
+        """Convert GQA weights to MHA by repeating k/v heads"""
+        if self.converted:
+            return
+            
+        weight = self.in_proj.weight.detach()
 
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_heads_kv * self.head_dim
+        
+        # Split the weights for q, k, v
+        q_weight = weight[:q_size]
+        k_weight = weight[q_size:q_size+kv_size]
+        v_weight = weight[q_size+kv_size:]
+        
+        repeat_factor = self.num_heads // self.num_heads_kv
+        expanded_k_weights = []
+        expanded_v_weights = []
+        
+        for i in range(self.num_heads_kv):
+            k_head_weight = k_weight[i * self.head_dim:(i+1) * self.head_dim]
+            v_head_weight = v_weight[i * self.head_dim:(i+1) * self.head_dim]
+            
+            for _ in range(repeat_factor):
+                expanded_k_weights.append(k_head_weight.clone())
+                expanded_v_weights.append(v_head_weight.clone())
+        
+        k_weight_expanded = torch.cat(expanded_k_weights, dim=0)
+        v_weight_expanded = torch.cat(expanded_v_weights, dim=0)
+        
+        new_weight = torch.cat([q_weight, k_weight_expanded, v_weight_expanded], dim=0)
+        
+        # Create a new Linear layer with the expanded weights
+        new_in_proj = nn.Linear(self.in_proj.in_features, 
+                            (3 * self.num_heads) * self.head_dim, 
+                            bias=False, device = weight.device, dtype = weight.dtype)
+        
+        # Copy the new weights to the new layer
+        with torch.no_grad():
+            new_in_proj.weight.copy_(new_weight)
+        
+        # Replace the old layer with the new one
+        self.in_proj = new_in_proj
+        self.converted = True
+
+    def forward(self, x: torch.Tensor, inference_params: InferenceParams, freqs_cis: torch.Tensor) -> torch.Tensor:
+        batch_size, seqlen, _ = x.shape
+
+        # If GQA is enabled we can use the original weights
+        # If not, we need to use the same number of heads for q,k,v and convert the weights for MHA
+        if self.use_gqa:
+            num_heads_kv = self.num_heads_kv
+        else:
+            if not self.converted:
+                self.convert_gqa_weights_to_mha()
+            num_heads_kv = self.num_heads
+
+        q_size = self.num_heads * self.head_dim
+        kv_size = num_heads_kv * self.head_dim
         q, k, v = self.in_proj(x).split([q_size, kv_size, kv_size], dim=-1)
-
+        
         q = q.view(batch_size, seqlen, self.num_heads, self.head_dim)
-        k = k.view(batch_size, seqlen, self.num_heads_kv, self.head_dim)
-        v = v.view(batch_size, seqlen, self.num_heads_kv, self.head_dim)
-
+        k = k.view(batch_size, seqlen, num_heads_kv, self.head_dim)
+        v = v.view(batch_size, seqlen, num_heads_kv, self.head_dim)
+            
         q = apply_rotary_emb(q, freqs_cis)
         k = apply_rotary_emb(k, freqs_cis)
 
@@ -133,7 +193,7 @@ class Attention(nn.Module):
 
         q, k, v = map(lambda x: x.transpose(1, 2), (q, k, v))
 
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=seqlen > 1, enable_gqa=True)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=seqlen > 1, enable_gqa=self.use_gqa)
 
         y = y.transpose(1, 2).contiguous().view(batch_size, seqlen, q_size)
 

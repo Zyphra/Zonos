@@ -76,6 +76,9 @@ class Zonos(nn.Module):
             if is_transformer and "torch" in BACKBONES:
                 backbone_cls = BACKBONES["torch"]
 
+        # MPS doesn't support GQA
+        config.backbone.attn_cfg["use_gqa"] = device.type != "mps"
+        
         model = cls(config, backbone_cls).to(device, torch.bfloat16)
         model.autoencoder.dac.to(device)
 
@@ -234,8 +237,9 @@ class Zonos(nn.Module):
 
         # Use CUDA Graphs if supported, and torch.compile otherwise.
         cg = self.can_use_cudagraphs()
-        decode_one_token = self._decode_one_token
-        decode_one_token = torch.compile(decode_one_token, dynamic=True, disable=cg or disable_torch_compile)
+        # MPS doesn't support torch.compile
+        disable_torch_compile = cg or disable_torch_compile or device.type == "mps"
+        decode_one_token = torch.compile(self._decode_one_token, dynamic=True, disable=disable_torch_compile)
 
         unknown_token = -1
         audio_seq_len = prefix_audio_len + max_new_tokens

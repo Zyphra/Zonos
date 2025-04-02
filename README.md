@@ -75,6 +75,104 @@ This should produce a `sample.wav` file in your project root directory.
 
 _For repeated sampling we highly recommend using the gradio interface instead, as the minimal example needs to load the model every time it is run._
 
+### API Usage (OpenAI-compatible)
+
+Zonos provides an OpenAI-compatible API that allows you to generate speech through HTTP requests.
+
+#### Setting up the API
+
+```bash
+# Clone the repository
+git clone https://github.com/Zyphra/Zonos.git
+cd Zonos
+
+# Build and start the API service
+docker compose up zonos-api
+```
+
+The API will be available at `http://localhost:8000`.
+
+#### API Endpoints
+
+The API provides the following main endpoints:
+
+1. **Generate Speech**: `/v1/audio/speech` (POST)
+   - Convert text to speech with optional voice cloning and emotion control
+
+2. **Create Voice**: `/v1/audio/voice` (POST)
+   - Upload a voice sample to use for voice cloning
+
+3. **List Models**: `/v1/audio/models` (GET)
+   - List available Zonos models
+
+#### Example API Usage with cURL
+
+**Creating a Voice:**
+```bash
+curl -X POST "http://localhost:8000/v1/audio/voice" \
+  -H "Content-Type: multipart/form-data" \
+  -F "file=@path/to/voice/sample.mp3" \
+  -F "name=my_voice"
+```
+
+**Generating Speech:**
+```bash
+curl -X POST "http://localhost:8000/v1/audio/speech" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Zyphra/Zonos-v0.1-transformer",
+    "input": "Hello, this is a test of the Zonos API.",
+    "voice": "voice_12345_0",
+    "speed": 1.0,
+    "language": "en-us",
+    "emotion": {
+      "happiness": 1.0
+    },
+    "response_format": "mp3"
+  }' \
+  --output speech.mp3
+```
+
+**Get Available Models:**
+```bash
+curl -X GET "http://localhost:8000/v1/audio/models"
+```
+
+#### Python Example
+
+```python
+import requests
+import json
+
+# Create a voice from audio sample
+with open("voice_sample.mp3", "rb") as file:
+    response = requests.post(
+        "http://localhost:8000/v1/audio/voice",
+        files={"file": file}
+    )
+voice_id = response.json()["voice_id"]
+
+# Generate speech using the created voice
+response = requests.post(
+    "http://localhost:8000/v1/audio/speech",
+    json={
+        "model": "Zyphra/Zonos-v0.1-transformer",
+        "input": "Hello, this is a test of the Zonos API.",
+        "voice": voice_id,
+        "speed": 1.0,
+        "language": "en-us",
+        "emotion": {
+            "happiness": 1.0
+        },
+        "response_format": "mp3"
+    }
+)
+
+# Save the generated audio
+with open("output.mp3", "wb") as f:
+    f.write(response.content)
+```
+
 ## Features
 
 - Zero-shot TTS with voice cloning: Input desired text and a 10-30s speaker sample to generate high quality TTS output
@@ -83,6 +181,7 @@ _For repeated sampling we highly recommend using the gradio interface instead, a
 - Audio quality and emotion control: Zonos offers fine-grained control of many aspects of the generated audio. These include speaking rate, pitch, maximum frequency, audio quality, and various emotions such as happiness, anger, sadness, and fear.
 - Fast: our model runs with a real-time factor of ~2x on an RTX 4090 (i.e. generates 2 seconds of audio per 1 second of compute time)
 - Gradio WebUI: Zonos comes packaged with an easy to use gradio interface to generate speech
+- OpenAI-compatible API: Zonos provides a REST API for easy integration with existing applications
 - Simple installation and deployment: Zonos can be installed and deployed simply using the docker file packaged with our repository.
 
 ## Installation
@@ -148,8 +247,11 @@ uv run sample.py
 git clone https://github.com/Zyphra/Zonos.git
 cd Zonos
 
-# For gradio
+# For gradio interface
 docker compose up
+
+# For API server
+docker compose up zonos-api
 
 # Or for development you can do
 docker build -t zonos .

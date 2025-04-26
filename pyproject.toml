@@ -1,6 +1,6 @@
 [project]
 name = "zonos"
-version = "0.1.0"
+version = "0.1.2"
 description = "Text-to-speech by Zyphra"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -10,15 +10,13 @@ dependencies = [
     "packaging",
     "inflect>=7.5.0",
     "kanjize>=1.5.0",
-    "numpy>=2.2.2",
-    "phonemizer>=3.3.0",
     "sudachidict-full>=20241021",
     "sudachipy>=0.6.10",
     "torchaudio>=2.5.1",
     "transformers>=4.48.1",
     "soundfile>=0.13.1",
-    "huggingface-hub>=0.28.1",
-    "gradio>=5.15.0",
+    "huggingface-hub<=0.30.2",
+    "phonemizer-fork>=3.3.2",
 ]
 
 # These are technically optional, but mamba-ssm is required to run hybrid models.
@@ -28,9 +26,15 @@ compile = [
     "mamba-ssm>=2.2.4",
     "causal-conv1d>=1.5.0.post8",
 ]
+gradio-app = [
+    "gradio>=5.15.0",
+]
+numpy = [
+    "numpy>=2.2.2",
+]
 
 [tool.setuptools.packages.find]
-include = ["zonos"]
+include = ["zonos", "zonos.*"]
 
 [tool.uv]
 no-build-isolation-package = ["flash-attn", "mamba-ssm", "causal-conv1d"]

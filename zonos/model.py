@@ -14,7 +14,7 @@ from zonos.conditioning import PrefixConditioner
 from zonos.config import InferenceParams, ZonosConfig
 from zonos.sampling import sample_from_logits
 from zonos.speaker_cloning import SpeakerEmbeddingLDA
-from zonos.utils import DEFAULT_DEVICE, find_multiple, pad_weight_
+from zonos.utils import DEFAULT_DEVICE, find_multiple, pad_weight_, hub_download
 
 DEFAULT_BACKBONE_CLS = next(iter(BACKBONES.values()))
 
@@ -58,8 +58,8 @@ class Zonos(nn.Module):
     def from_pretrained(
         cls, repo_id: str, revision: str | None = None, device: str = DEFAULT_DEVICE, **kwargs
     ) -> "Zonos":
-        config_path = hf_hub_download(repo_id=repo_id, filename="config.json", revision=revision)
-        model_path = hf_hub_download(repo_id=repo_id, filename="model.safetensors", revision=revision)
+        config_path = hub_download(repo_id=repo_id, filename="config.json", revision=revision)
+        model_path = hub_download(repo_id=repo_id, filename="model.safetensors", revision=revision)
         return cls.from_local(config_path, model_path, device, **kwargs)
 
     @classmethod
@@ -131,17 +131,17 @@ class Zonos(nn.Module):
         We only recapture if the batch size changes.
         """
         # TODO: support cfg_scale==1
-        if cfg_scale == 1.0:
-            hidden_states = self.embed_codes(input_ids)
-            return self._compute_logits(hidden_states, inference_params, cfg_scale)
+        # if cfg_scale == 1.0:
+        #    hidden_states = self.embed_codes(input_ids)
+        #    return self._compute_logits(hidden_states, inference_params, cfg_scale)
 
-        bsz = input_ids.size(0)
-
+        # Transformer does not support cudagraphs:
         if not allow_cudagraphs or input_ids.device.type != "cuda":
             hidden_states_local = self.embed_codes(input_ids)
             hidden_states_local = hidden_states_local.repeat(2, 1, 1)
             return self._compute_logits(hidden_states_local, inference_params, cfg_scale)
 
+        bsz = input_ids.size(0)
         need_capture = (self._cg_graph is None) or (self._cg_batch_size != bsz)
 
         if need_capture:
@@ -190,8 +190,14 @@ class Zonos(nn.Module):
         to append new embeddings, then compute the logits.
         """
         # Replicate input_ids if CFG is enabled
-        if cfg_scale != 1.0:
-            input_ids = input_ids.expand(prefix_hidden_states.shape[0], -1, -1)
+        #if cfg_scale != 1.0:
+        #    input_ids = input_ids.expand(prefix_hidden_states.shape[0], -1, -1)
+
+        if input_ids.shape[0] != prefix_hidden_states.shape[0]:
+            # Calculate the required duplication factor.
+            factor = prefix_hidden_states.shape[0] // input_ids.shape[0]
+            input_ids = input_ids.repeat(factor, 1, 1)   
+
         hidden_states = torch.cat([prefix_hidden_states, self.embed_codes(input_ids)], dim=1)
         return self._compute_logits(hidden_states, inference_params, cfg_scale)
 
@@ -257,7 +263,10 @@ class Zonos(nn.Module):
 
         offset = delayed_prefix_audio_codes.shape[2]
         frame = delayed_codes[..., offset : offset + 1]
-        frame.masked_scatter_(frame == unknown_token, next_token)
+        # For multiple batches, we can't use frame.masked_scatter_(frame == unknown_token, next_token) 
+        # because it is continuing one-by-one for each unmasked entry
+        # going across batches
+        delayed_codes[..., offset : offset + 1] = torch.where(frame == unknown_token, next_token, frame)
 
         prefix_length = prefix_conditioning.shape[1] + prefix_audio_len + 1
         inference_params.seqlen_offset += prefix_length
@@ -265,6 +274,7 @@ class Zonos(nn.Module):
 
         logit_bias = torch.zeros_like(logits)
         logit_bias[:, 1:, self.eos_token_id] = -torch.inf  # only allow codebook 0 to predict EOS
+        logit_bias[:, 0, self.eos_token_id] -= torch.log(torch.tensor(8.0, device=logits.device)) # Make EOS less likely because audio often is cut off
 
         stopping = torch.zeros(batch_size, dtype=torch.bool, device=device)
         max_steps = delayed_codes.shape[2] - offset
@@ -294,7 +304,8 @@ class Zonos(nn.Module):
                     next_token[i, idx] = self.eos_token_id
 
             frame = delayed_codes[..., offset : offset + 1]
-            frame.masked_scatter_(frame == unknown_token, next_token)
+            delayed_codes[..., offset : offset + 1] = torch.where(frame == unknown_token, next_token, frame)
+
             inference_params.seqlen_offset += 1
             inference_params.lengths_per_sample[:] += 1
 
@@ -306,10 +317,27 @@ class Zonos(nn.Module):
             if callback is not None and not callback(frame, step, max_steps):
                 break
 
+        # Close the progress bar
+        progress.close()
+
+        # Revert the delay pattern to restore normal sequential ordering
         out_codes = revert_delay_pattern(delayed_codes)
-        out_codes.masked_fill_(out_codes >= 1024, 0)
+
+        # Find the first EOS token for each sample in codebook 0
+        eos_positions = (out_codes[:, 0, :] == self.eos_token_id).int().argmax(dim=-1)
+        eos_positions[eos_positions == 0] = out_codes.shape[2]
+
+        # Slice off anything beyond offset - 9
         out_codes = out_codes[..., : offset - 9]
 
-        self._cg_graph = None  # reset cuda graph to avoid cache changes
+        # Mask out invalid tokens (>= 1024) to 0
+        out_codes.masked_fill_(out_codes >= 1024, 0)
 
-        return out_codes
+        # Trim each sequence at its own EOS position and store in a list
+        out_codes_list = [out_codes[i, :, prefix_audio_len:eos_positions[i]].clone() for i in range(out_codes.shape[0])]
+
+        # Reset internal CUDA graph if used
+        self._cg_graph = None
+
+        # Return list of variable-length sequences
+        return out_codes_list
